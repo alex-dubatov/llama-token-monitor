@@ -1,0 +1,88 @@
+# llama-token-monitor
+
+Сбор и визуализация использования токенов и KV-кэша llama.cpp под управлением
+llama-swap на этой машине.
+
+- **Бэкенд** — Python (FastAPI + SQLite). Парсит `journalctl -u llama-swap`,
+  извлекает метрики на уровне запроса (задачи llama.cpp), пишет в БД, отдаёт
+  read-only API.
+- **Фронтенд** — React (Vite), тёмный дашборд: карточки токенов, графики,
+  разбивка по моделям, журнал жизненного цикла моделей.
+
+## Что собирается (источник — логи llama.cpp в journald)
+
+| Метрика | Откуда в логе |
+|---|---|
+| Входные токены, всего (`prompt_total_est`) | `prompt processing` прогресс-строки: `n_tokens / progress` |
+| Входные токены, новые (`prompt_new_tokens`) | `prompt eval time = X ms / N tokens` → N = `n_prompt_processed` (хвост, пере-процессированный; при cache hit мало) |
+| Из кэша (`prompt_cached` / `cache_hit_ratio`) | `selected slot by LCP similarity, f_sim_best = F` → доля запроса, уже присутствовавшая в KV-кэше слота; `LRU` = 0 |
+| Выходные токены (`gen_tokens`) | финальная `eval time = X ms / N tokens` → N = `n_gen` (суммарно за задачу) |
+| Скорость генерации (live) | живые сэмплы `tg = ... t/s` / `tg_3s` → таблица `gen_samples` |
+| Скорость prefill | `prompt_new_tokens / prompt_ms` |
+| Draft-модель | `draft: accepted ... / mean accepted length ...` |
+| CUDA-графы | `graphs reused` (повторное использование графов — НЕ про prompt-кэш) |
+| Жизненный цикл моделей | `Executing start command`, `model loaded`, TTL-выгрузка, exit-коды |
+| KV-кэш события | `alloc: making room ... removing oldest entry`, `skipping` (превышение лимита) |
+| Ошибки | `send_error: task id = N, error: ...`, exit-коды процессов |
+
+Семантика полей сверена с исходниками этого билда
+(`llama.cpp/tools/server/server-context.cpp`, `server-task.cpp`):
+`prompt eval N` — только новый хвост; финальный `eval time N` — всего сгенерировано;
+`f_sim_best = lcp_length / task_tokens` — реальный сигнал cache hit;
+`graphs reused` — переиспользование CUDA-графов, не prompt-кэш.
+
+## Запуск
+
+```bash
+cd /home/alexander/src/llama-token-monitor
+VENV=/home/alexander/.hermes/installs/ceaeaf8cf8ab1ea1/environments/702e319eb0944d3a8beda75e6b2a2a3c/venv/bin/python
+
+# 1. сборщик: бэкилл 24ч + live-follow (каждые 5с flush, переживает смерть journalctl)
+$VENV backend/collector.py            # или --once (слив без follow), --no-backfill
+
+# 2. API + фронтенд (сборка frontend/dist отдаётся с того же порта)
+$VENV backend/server.py               # http://127.0.0.1:8123  (LTM_PORT, LTM_DB, LTM_SWAP_KEY)
+```
+
+Фронтенд отдельно (dev, с прокси `/api` → :8123):
+
+```bash
+cd frontend && npm run dev            # http://127.0.0.1:5173
+npm run build                         # production → frontend/dist
+```
+
+## API (GET-only, CORS открыт)
+
+| Эндпоинт | Что |
+|---|---|
+| `/api/health` | пинг |
+| `/api/status` | живость сборщика (heartbeat), размеры БД |
+| `/api/summary?hours=24[&model=]` | агрегаты: запросы, токены (весь/новый/кэш/выход), скорости, по моделям, cache hit rate |
+| `/api/timeseries?hours=24&interval=60` | бакеты: токены, запросы, prefill/gen t/s (итог + live `tg_3s`), draft |
+| `/api/tasks?hours=24&limit=200` | построчные задачи со всеми полями |
+| `/api/model-events`, `/api/cache-events`, `/api/errors` | события |
+| `/api/models-known`, `/api/live-models` | реестр моделей / текущий статус из llama-swap :8080 |
+
+## Проверки
+
+```bash
+$VENV backend/test_parser.py /tmp/llamaswap-sample.log   # парсер на реальном дамп-журнале
+$VENV backend/test_api.py                                # smoke всех API-эндпоинтов (сервер должен быть запущен)
+```
+
+Проверено на 12ч реальном журнале: 360 задач, 94.4% строк распознано,
+суммы prompt/gen/кэш заполнены, LCP-соотношения привязаны к задачам
+(строки выбора слота идут с `task -1`, реальный id приходит на следующей
+`launch_slot_` — парер держит pending на слот).
+
+## Файлы
+
+```
+backend/llama_log_parser.py   парсер journalctl → структурированные метрики
+backend/collector.py          journalctl -f → SQLite (24h backfill + follow)
+backend/server.py             FastAPI + отдача frontend/dist
+backend/test_parser.py        проверка парсера по дамп-журналу
+backend/test_api.py           smoke всех эндпоинтов
+frontend/                     React-дашборд (Vite): src/App.jsx, Chart.jsx, api.js, format.js
+data/monitor.db               SQLite (tasks, gen_samples, model/cache/swap events, errors)
+```
