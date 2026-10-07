@@ -33,6 +33,31 @@ llama-swap на этой машине.
 
 ## Запуск
 
+### Постоянно (как развёрнуто на риге)
+
+Две systemd **user**-службы (linger включён, работают после выlogina):
+
+```bash
+systemctl --user status llama-token-monitor.service            # API + дашборд, 0.0.0.0:8123
+systemctl --user status llama-token-monitor-collector.service  # journalctl -> SQLite, live-follow
+```
+
+- Файлы юнитов: `~/.config/systemd/user/llama-token-monitor*.service`.
+- `LTM_HOST=0.0.0.0` — чтобы дашборд был достижим с ноутбука через Caddy
+  (см. ниже). API GET-only, секретов не отдаёт.
+- Сборщик переживает смерть journalctl и «уехавший вперёд» курсор: если
+  `last_ts` оказался новее последнего записи журнала (сдвиг часов),
+  он перезацепляет `--since` к максимуму журнала, а duple-по-времени и
+  upsert по (model, process_start_ts, task) не дают дублей.
+
+Доступ с ноутбука (Windows, Caddy на `C:\Users\Alexander\tools\caddy`):
+
+```
+http://127.0.0.1:18123        # -> http://192.168.0.110:8123 (Caddyfile.generated, site http://:18123)
+```
+
+### Вручную (dev / отладка)
+
 ```bash
 cd /home/alexander/src/llama-token-monitor
 VENV=/home/alexander/.hermes/installs/ceaeaf8cf8ab1ea1/environments/702e319eb0944d3a8beda75e6b2a2a3c/venv/bin/python
@@ -41,7 +66,7 @@ VENV=/home/alexander/.hermes/installs/ceaeaf8cf8ab1ea1/environments/702e319eb094
 $VENV backend/collector.py            # или --once (слив без follow), --no-backfill
 
 # 2. API + фронтенд (сборка frontend/dist отдаётся с того же порта)
-$VENV backend/server.py               # http://127.0.0.1:8123  (LTM_PORT, LTM_DB, LTM_SWAP_KEY)
+$VENV backend/server.py               # LTM_HOST (по умолч. 127.0.0.1), LTM_PORT=8123, LTM_DB, LTM_SWAP_KEY
 ```
 
 Фронтенд отдельно (dev, с прокси `/api` → :8123):
