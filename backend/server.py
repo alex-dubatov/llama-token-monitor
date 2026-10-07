@@ -29,6 +29,28 @@ SWAP_URL = os.environ.get("LTM_SWAP_URL", "http://127.0.0.1:8080")
 SWAP_KEY = os.environ.get("LTM_SWAP_KEY", "rig-8LsUpcQTmMYe5vYpOrrl3A2CupmIRf1F")
 
 
+def busy_time_ms(intervals) -> int:
+    """Total wall-clock ms covered by any task (interval union).
+
+    llama-server serves several slots concurrently (e.g. n_slots=2), so
+    summing per-task durations double-counts overlapped wall time and
+    understates machine throughput (tokens per wall second). The union of
+    [first_ts, last_ts] intervals is the busy time: tokens / union = the
+    real aggregate t/s this box actually produced.
+    """
+    iv = sorted((a, b) for a, b in intervals if b and b > a)
+    total = 0
+    e = 0
+    for a, b in iv:
+        if a > e:
+            total += b - a
+            e = b
+        elif b > e:
+            total += b - e
+            e = b
+    return total
+
+
 def get_db() -> sqlite3.Connection:
     conn = sqlite3.connect(CONFIG["db_path"])
     conn.row_factory = sqlite3.Row
@@ -100,6 +122,28 @@ def summary(
             FROM tasks WHERE first_ts >= ?{m}
         """, params).fetchone()
 
+        # busy time (union of task intervals) and peak concurrency: several
+        # slots run at once, so per-task ms sums are NOT wall-clock exclusive.
+        ivs = []
+        iv_by_model: dict = {}
+        for mdl, fts, lts in conn.execute(
+                f"SELECT model, first_ts, last_ts FROM tasks WHERE first_ts >= ?{m}",
+                params):
+            ivs.append((fts, lts))
+            iv_by_model.setdefault(mdl, []).append((fts, lts))
+        busy = busy_time_ms(ivs)
+        # sweep-line: true peak number of simultaneously open tasks
+        events: list[tuple[int, int]] = []
+        for a, b in ivs:
+            if b > a:
+                events.append((a, 1)); events.append((b, -1))
+        events.sort(key=lambda e: (e[0], e[1]))
+        cur = max_conc = 0
+        for _, d in events:
+            cur += d
+            if cur > max_conc:
+                max_conc = cur
+
         by_model = conn.execute(f"""
             SELECT model,
               COUNT(*) AS requests,
@@ -115,16 +159,27 @@ def summary(
             GROUP BY model ORDER BY requests DESC
         """, params).fetchall()
 
+        # per-model busy time (union of that model's task intervals) so the
+        # per-model speed shown below uses wall-clock busy time, not the sum
+        # of per-task ms (which double-counts concurrent slots).
+        busy_by_model: dict = {}
+        for mdl, iv in iv_by_model.items():
+            busy_by_model[mdl] = busy_time_ms(iv)
+
         d = dict(row)
-        # overall speeds: total tokens / total ms
+        # per-task totals: sum of each task's own (tokens / task time) ms.
+        # With concurrent slots this is NOT wall-clock exclusive — use the
+        # busy-time union below for machine throughput.
         prefill_s = d["prompt_ms_sum"] / 1000 if d["prompt_ms_sum"] else 0
         gen_s = d["gen_ms_sum"] / 1000 if d["gen_ms_sum"] else 0
+        busy_s = busy / 1000
         out = {
             "window_hours": hours,
             "model": model,
             "requests": d["requests"] or 0,
             "completed": d["completed"] or 0,
             "truncated": d["truncated"] or 0,
+            "concurrency": {"busy_time_s": int(busy_s), "peak": max_conc},
             "tokens": {
                 "prompt_total": d["prompt_total"] or 0,
                 "prompt_new": d["prompt_new"] or 0,
@@ -135,11 +190,23 @@ def summary(
             "speeds": {
                 "prefill_tps": round(d["prompt_new"] / prefill_s, 1) if prefill_s else None,
                 "gen_tps": round(d["generated"] / gen_s, 1) if gen_s else None,
+                # aggregate throughput over real wall-clock busy time (slots
+                # merged): what this machine actually produced per second
+                "gen_tps_wall": round(d["generated"] / busy_s, 1) if busy_s else None,
                 "draft_acceptance": (d["d_acc"] / d["d_gen"]) if d["d_gen"] else None,
             },
             "cache_hit_rate": round(d["prompt_cached"] / d["prompt_total"], 4)
                 if d["prompt_total"] else None,
-            "by_model": [dict(r) for r in by_model],
+            "by_model": [
+                {
+                    **dict(r),
+                    "busy_time_s": int(busy_by_model.get(r["model"], 0) / 1000),
+                    "gen_tps_wall": round(r["generated"] / (busy_by_model[r["model"]] / 1000), 1)
+                        if r["model"] in busy_by_model and busy_by_model[r["model"]]
+                        and r["generated"] else None,
+                }
+                for r in by_model
+            ],
             "range": {"from": d["min_ts"], "to": d["max_ts"]},
         }
         return out
@@ -179,6 +246,16 @@ def timeseries(
             FROM tasks WHERE first_ts >= ?{m}
             GROUP BY bucket ORDER BY bucket
         """, params).fetchall()
+        # per-bucket busy time (union of task intervals starting in the
+        # bucket): summing task ms double-counts concurrent slots
+        busy_by_bucket: dict = {}
+        iv_by_bucket: dict = {}
+        for bkt, fts, lts in conn.execute(
+                f"SELECT (first_ts - first_ts % {iv_ms}) AS bucket, first_ts, last_ts "
+                f"FROM tasks WHERE first_ts >= ?{m}", params):
+            iv_by_bucket.setdefault(bkt, []).append((fts, lts))
+        for bkt, iv in iv_by_bucket.items():
+            busy_by_bucket[bkt] = busy_time_ms(iv)
 
         gen = conn.execute(f"""
             SELECT (ts - ts % {iv_ms}) AS bucket,
@@ -206,7 +283,10 @@ def timeseries(
                     "generated": r["generated"] if r else 0,
                     "prefill_tps": round(r["prompt_new"] / prefill_s, 1)
                         if r and prefill_s else None,
-                    "gen_tps": round(r["generated"] / gen_s, 1) if r and gen_s else None,
+                    "gen_tps": round(r["generated"] / gen_s, 1)
+                        if r and gen_s else None,
+                    "gen_tps_wall": round(r["generated"] / (busy_by_bucket[b] / 1000), 1)
+                        if r and r["generated"] and busy_by_bucket.get(b) else None,
                     "gen_tps_live": g["avg_tg3s"] if g else None,
                     "gen_tps_max": g["max_tg3s"] if g else None,
                     "draft_acceptance": (r["d_acc"] / r["d_gen"]) if r and r["d_gen"] else None,

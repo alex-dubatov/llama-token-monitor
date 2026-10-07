@@ -77,8 +77,9 @@ export default function App() {
       ],
       req: { xs, values: pts.map((p) => p.requests) },
       gen: [
-        { name: "gen t/s (live)", color: "#c084fc", values: pts.map((p) => p.gen_tps_live ?? 0) },
-        { name: "gen t/s (completed)", color: "#8b5cf6", values: pts.map((p) => p.gen_tps ?? 0) },
+        { name: "throughput t/s (wall)", color: "#c084fc", values: pts.map((p) => p.gen_tps_wall ?? 0) },
+        { name: "per-req t/s (final)", color: "#8b5cf6", values: pts.map((p) => p.gen_tps ?? 0) },
+        { name: "live t/s (per slot)", color: "#2ea66b", values: pts.map((p) => p.gen_tps_live ?? 0) },
       ],
       prefill: [{ name: "prefill t/s", color: "#4f8cff", values: pts.map((p) => p.prefill_tps ?? 0) }],
     };
@@ -143,8 +144,11 @@ export default function App() {
         <Stat label="Prompt new" value={fmtTok(tk.prompt_new)} sub="re-prefilled (cache miss)" accent="blue" />
         <Stat label="From cache" value={fmtTok(tk.prompt_cached)} sub={`hit rate ${fmtPct(s.cache_hit_rate)}`} accent="teal" />
         <Stat label="Generated" value={fmtTok(tk.generated)} sub="output tokens" accent="purple" />
-        <Stat label="Prefill" value={fmtTps(spd.prefill_tps)} sub="prompt t/s" accent="blue" />
-        <Stat label="Gen speed" value={fmtTps(spd.gen_tps)} sub={spd.draft_acceptance != null ? `draft acc ${fmtPct(spd.draft_acceptance)}` : "tokens / s"} accent="purple" />
+        <Stat label="Throughput" value={fmtTps(spd.gen_tps_wall)}
+          sub={spd.gen_tps != null ? `per-req avg ${fmtTps(spd.gen_tps)}` : "tokens / s (wall)"}
+          accent="purple" />
+        <Stat label="Concurrency" value={s.concurrency?.peak ?? "–"}
+          sub={s.concurrency ? `slots · busy ${fmtDur(s.concurrency.busy_time_s * 1000)}` : "peak parallel tasks"} />
       </section>
 
       <section className="grid">
@@ -168,7 +172,11 @@ export default function App() {
         <div className="panel">
           <div className="panel-h">
             <h2>Generation speed</h2>
-            <div className="legend"><span><i style={{ background: "#c084fc" }} />live</span><span><i style={{ background: "#8b5cf6" }} />final</span></div>
+            <div className="legend">
+              <span><i style={{ background: "#c084fc" }} />throughput (wall, slots merged)</span>
+              <span><i style={{ background: "#8b5cf6" }} />per-request final</span>
+              <span><i style={{ background: "#2ea66b" }} />live per-slot</span>
+            </div>
           </div>
           {chart ? <AreaChart xs={chart.xs} series={chart.gen} height={130} yFmt={(v) => v.toFixed(0)} /> : <div className="chart-empty">loading…</div>}
         </div>
@@ -186,7 +194,7 @@ export default function App() {
                 <tr>
                   <th>model</th><th className="r">requests</th><th className="r">prompt total</th>
                   <th className="r">new</th><th className="r">cached</th><th className="r">generated</th>
-                  <th className="r">prefill</th><th className="r">gen</th><th>last</th>
+                  <th className="r">prefill</th><th className="r">gen (wall)</th><th>last</th>
                 </tr>
               </thead>
               <tbody>
@@ -203,7 +211,7 @@ export default function App() {
                       <td className="r">{fmtTok(cached)} <span className="muted">{m.prompt_total ? fmtPct(cached / m.prompt_total) : ""}</span></td>
                       <td className="r">{fmtTok(m.generated)}</td>
                       <td className="r">{ps ? (m.prompt_new / ps).toFixed(0) + " t/s" : "–"}</td>
-                      <td className="r">{gs ? (m.generated / gs).toFixed(1) + " t/s" : "–"}</td>
+                      <td className="r">{m.gen_tps_wall != null ? m.gen_tps_wall.toFixed(1) + " t/s" : (gs ? (m.generated / gs).toFixed(1) + " t/s" : "–")}</td>
                       <td>{m.last_ts ? fmtDur(Date.now() - m.last_ts) + " ago" : "–"}</td>
                     </tr>
                   );
