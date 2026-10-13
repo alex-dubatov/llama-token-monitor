@@ -47,6 +47,7 @@ select {
   background: var(--panel); color: var(--text); border: 1px solid var(--border);
   border-radius: 8px; padding: 7px 10px; font-size: 13px; max-width: 260px; cursor: pointer;
 }
+select.window { min-width: 88px; font-weight: 600; }
 
 /* status bar */
 .statusbar {

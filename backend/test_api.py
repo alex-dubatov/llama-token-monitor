@@ -34,13 +34,19 @@ check("summary.tokens complete", t["prompt_total"] > 0 and t["generated"] > 0,
       f"total={t['prompt_total']} new={t['prompt_new']} cached={t['prompt_cached']} gen={t['generated']}")
 check("summary.speeds", d["speeds"]["prefill_tps"] and d["speeds"]["gen_tps"],
       f"prefill={d['speeds']['prefill_tps']} gen={d['speeds']['gen_tps']}")
-check("summary.by_model", len(d["by_model"]) >= 2)
+check("summary.by_model", len(d["by_model"]) >= 1, f"models_in_24h={len(d['by_model'])}")
 check("summary.cache_hit_rate 0..1", 0 <= d["cache_hit_rate"] <= 1, f"={d['cache_hit_rate']}")
 
-# summary per-model
-d2 = get("/api/summary?hours=24&model=qwen3.8-27b-q5km-slots2")
-check("summary.model filter", d2["model"] == "qwen3.8-27b-q5km-slots2" and d2["requests"] > 0,
-      f"requests={d2['requests']}")
+# all time (hours=0) — state-independent by_model/model-filter checks:
+# the box may have run a single model over the last 24 h, so derive the
+# model to filter from the all-time breakdown instead of hardcoding one.
+d_all = get("/api/summary?hours=0")
+check("summary.hours=0 (all time)", d_all["requests"] >= d["requests"] and len(d_all["by_model"]) >= 2,
+      f"requests={d_all['requests']} models={len(d_all['by_model'])}")
+model_pick = max(d_all["by_model"], key=lambda m: m["requests"])["model"]
+d2 = get(f"/api/summary?hours=0&model={model_pick}")
+check("summary.model filter", d2["model"] == model_pick and d2["requests"] > 0,
+      f"model={model_pick} requests={d2['requests']}")
 
 # timeseries
 ts = get("/api/timeseries?hours=1&interval=60")

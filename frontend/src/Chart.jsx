@@ -9,6 +9,17 @@ function niceMax(v) {
   return nf * exp;
 }
 
+// X-axis tick label: plain HH:MM for short spans, DD.MM HH:MM once the
+// window stretches past 1.5 days so multi-day charts stay readable.
+function tickLabel(t, spanMs) {
+  if (spanMs > 36 * 3600 * 1000) {
+    const d = new Date(t);
+    const p = (n) => String(n).padStart(2, "0");
+    return `${p(d.getDate())}.${p(d.getMonth() + 1)} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+  return new Date(t).toLocaleTimeString("en-GB", { hour12: false, hour: "2-digit", minute: "2-digit" });
+}
+
 /**
  * Stacked / multi-series area chart.
  * series: [{name, color, values: number[]}]  (aligned with xs)
@@ -61,6 +72,7 @@ export function AreaChart({ xs, series, height = 180, yFmt = (v) => v, stacked =
   const yticks = Array.from({ length: grid + 1 }, (_, i) => (max / grid) * i);
   // x ticks (~6)
   const xt = Math.max(1, Math.floor(xs.length / 6));
+  const span = xs.length ? xs[xs.length - 1] - xs[0] : 0;
 
   return (
     <svg viewBox={`0 0 ${W} ${H}`} className="chart" role="img">
@@ -73,7 +85,7 @@ export function AreaChart({ xs, series, height = 180, yFmt = (v) => v, stacked =
       {xs.map((t, i) =>
         i % xt === 0 ? (
           <text key={i} x={xScale(i)} y={H - 8} textAnchor="middle" className="tick">
-            {new Date(t).toLocaleTimeString("en-GB", { hour12: false, hour: "2-digit", minute: "2-digit" })}
+            {tickLabel(t, span)}
           </text>
         ) : null
       )}
@@ -100,6 +112,7 @@ export function BarChart({ xs, values, height = 120, color = "#4f8cff", yFmt = (
   const yScale = (v) => padT + ih - (v / mx) * ih;
   if (!n) return <div className="chart-empty">no data in window</div>;
   const xt = Math.max(1, Math.floor(n / 6));
+  const span = n ? xs[n - 1] - xs[0] : 0;
   return (
     <svg viewBox={`0 0 ${W} ${H}`} className="chart" role="img">
       {[0, 0.25, 0.5, 0.75, 1].map((f) => (
@@ -124,7 +137,7 @@ export function BarChart({ xs, values, height = 120, color = "#4f8cff", yFmt = (
       {xs.map((t, i) =>
         i % xt === 0 ? (
           <text key={i} x={xScale(i)} y={H - 8} textAnchor="middle" className="tick">
-            {new Date(t).toLocaleTimeString("en-GB", { hour12: false, hour: "2-digit", minute: "2-digit" })}
+            {tickLabel(t, span)}
           </text>
         ) : null
       )}

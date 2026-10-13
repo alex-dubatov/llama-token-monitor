@@ -4,7 +4,21 @@ import { AreaChart, BarChart } from "./Chart";
 import { fmtTok, fmtTokExact, fmtTps, fmtPct, fmtTime, fmtDur } from "./format";
 import "./styles.css";
 
-const HOURS_OPTS = [1, 6, 24, 72, 168];
+const HOURS_OPTS = [1, 6, 24, 72, 168, 240, 336, 504, 672, 744, 0];
+
+function windowLabel(h) {
+  if (h === 0) return "all time";
+  if (h >= 24) return `${h / 24}d`;
+  return `${h}h`;
+}
+
+// Bucket size for the charts: 1 min for a day, 5 min for a week, 1 h for
+// anything longer (keeps the SVG chart to a few hundred points).
+function intervalFor(hours) {
+  if (hours === 0 || hours > 168) return 3600;
+  if (hours > 24) return 300;
+  return 60;
+}
 
 function Stat({ label, value, sub, accent }) {
   return (
@@ -17,8 +31,17 @@ function Stat({ label, value, sub, accent }) {
 }
 
 export default function App() {
-  const [hours, setHours] = useState(24);
-  const [model, setModel] = useState("");
+  // deep link: /?hours=744&model=... — hours must be one of HOURS_OPTS
+  const [init] = useState(() => {
+    const p = new URLSearchParams(window.location.search);
+    const h = Number(p.get("hours"));
+    return {
+      hours: HOURS_OPTS.includes(h) ? h : 24,
+      model: p.get("model") || "",
+    };
+  });
+  const [hours, setHours] = useState(init.hours);
+  const [model, setModel] = useState(init.model);
   const [models, setModels] = useState([]);
   const [data, setData] = useState(null);
   const [ts, setTs] = useState(null);
@@ -35,7 +58,7 @@ export default function App() {
       if (model) q.set("model", model);
       const [d, t, st, lm, ev] = await Promise.all([
         api.summary(hours, model),
-        api.timeseries(hours, 60, model),
+        api.timeseries(hours, intervalFor(hours), model),
         api.status(),
         api.liveModels().catch(() => null),
         api.modelEvents(72),
@@ -100,13 +123,11 @@ export default function App() {
           </div>
         </div>
         <div className="controls">
-          <div className="seg">
+          <select className="window" value={hours} onChange={(e) => setHours(Number(e.target.value))} title="time window">
             {HOURS_OPTS.map((h) => (
-              <button key={h} className={hours === h ? "on" : ""} onClick={() => setHours(h)}>
-                {h >= 24 ? `${h / 24}d` : `${h}h`}
-              </button>
+              <option key={h} value={h}>{windowLabel(h)}</option>
             ))}
-          </div>
+          </select>
           <select value={model} onChange={(e) => setModel(e.target.value)}>
             <option value="">all models</option>
             {models.map((m) => (
@@ -238,7 +259,7 @@ export default function App() {
       </section>
 
       <footer className="foot">
-        data from <span className="mono">journalctl -u llama-swap</span> · collected every 30s · window {hours >= 24 ? `${hours / 24}d` : `${hours}h`}
+        data from <span className="mono">journalctl -u llama-swap</span> · stored forever in the monitor DB · window {windowLabel(hours)}
         {s.range?.from ? ` · span ${fmtDur(s.range.to - s.range.from)}` : ""}
       </footer>
     </div>

@@ -8,6 +8,11 @@ llama-swap на этой машине.
   read-only API.
 - **Фронтенд** — React (Vite), тёмный дашборд: карточки токенов, графики,
   разбивка по моделям, журнал жизненного цикла моделей.
+- **Хранение** — всё собранные данные живут в собственной БД монитора
+  `data/monitor.db` (не в БД gpuwatch) и **никогда не удаляются**: бэкилл при
+  первом старте закрывает весь доступный журнал (`LTM_BACKFILL_HOURS=0`),
+  дальше сборщик только дописывает. Поэтому в окне выбора можно смотреть
+  10/14/21/28/31 день и «all time» (всё время).
 
 ## Что собирается (источник — логи llama.cpp в journald)
 
@@ -82,11 +87,16 @@ npm run build                         # production → frontend/dist
 |---|---|
 | `/api/health` | пинг |
 | `/api/status` | живость сборщика (heartbeat), размеры БД |
-| `/api/summary?hours=24[&model=]` | агрегаты: запросы, токены (весь/новый/кэш/выход), скорости, по моделям, cache hit rate |
-| `/api/timeseries?hours=24&interval=60` | бакеты: токены, запросы, prefill/gen t/s (итог + live `tg_3s`), draft |
+| `/api/summary?hours=24[&model=]` | агрегаты: запросы, токены (весь/новый/кэш/выход), скорости, по моделям, cache hit rate. `hours=0` — всё время |
+| `/api/timeseries?hours=24&interval=60` | бакеты: токены, запросы, prefill/gen t/s (итог + live `tg_3s`), draft. `hours=0` — всё время (бакеты от первого до последнего с данными) |
 | `/api/tasks?hours=24&limit=200` | построчные задачи со всеми полями |
 | `/api/model-events`, `/api/cache-events`, `/api/errors` | события |
 | `/api/models-known`, `/api/live-models` | реестр моделей / текущий статус из llama-swap :8080 |
+
+У всех оконных эндпоинтов `hours` принимает 0 (всё время) до 24×366.
+Дашборд: селектор окна 1h/6h/1d/3d/7d/10d/14d/21d/28d/31d/all time;
+размер бакета графиков масштабируется (60 с ≤ 1d, 300 с ≤ 7d, 3600 с выше),
+у длинных окон ось X подписана датами.
 
 ## Проверки
 
@@ -104,10 +114,10 @@ $VENV backend/test_api.py                                # smoke всех API-э
 
 ```
 backend/llama_log_parser.py   парсер journalctl → структурированные метрики
-backend/collector.py          journalctl -f → SQLite (24h backfill + follow)
+backend/collector.py          journalctl -f → SQLite (бэкилл всего журнала + follow)
 backend/server.py             FastAPI + отдача frontend/dist
 backend/test_parser.py        проверка парсера по дамп-журналу
 backend/test_api.py           smoke всех эндпоинтов
 frontend/                     React-дашборд (Vite): src/App.jsx, Chart.jsx, api.js, format.js
-data/monitor.db               SQLite (tasks, gen_samples, model/cache/swap events, errors)
+data/monitor.db               SQLite (tasks, gen_samples, model/cache/swap events, errors) — собственная БД, данные не удаляются
 ```

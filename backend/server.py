@@ -57,6 +57,11 @@ def get_db() -> sqlite3.Connection:
     return conn
 
 
+def _since_ms(hours: float) -> int:
+    """Window start in epoch ms; hours<=0 means 'all time' (no lower bound)."""
+    return 0 if hours <= 0 else int((time.time() - hours * 3600) * 1000)
+
+
 def _meta(conn, key: str) -> Optional[str]:
     row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
     return row[0] if row else None
@@ -93,13 +98,13 @@ def status():
 # ----------------------------------------------------------------- summary
 @app.get("/api/summary")
 def summary(
-    hours: float = Query(24, ge=0.05, le=24 * 30),
+    hours: float = Query(24, ge=0, le=24 * 366),
     model: Optional[str] = None,
 ):
-    """Aggregate token usage. Returns everything per window plus per-model split."""
+    """Aggregate token usage. hours=0 = all time. Per-model split included."""
     conn = get_db()
     try:
-        since = int((time.time() - hours * 3600) * 1000)
+        since = _since_ms(hours)
         m = " AND model = ?" if model else ""
         params = [since] + ([model] if model else [])
 
@@ -217,15 +222,15 @@ def summary(
 # ------------------------------------------------------------- timeseries
 @app.get("/api/timeseries")
 def timeseries(
-    hours: float = Query(24, ge=0.05, le=24 * 30),
+    hours: float = Query(24, ge=0, le=24 * 366),
     model: Optional[str] = None,
     interval: int = Query(30, ge=1, le=3600),
 ):
-    """Per-interval buckets: tokens, cache hits, speeds, requests."""
+    """Per-interval buckets: tokens, cache hits, speeds, requests. hours=0 = all time."""
     conn = get_db()
     try:
         now = int(time.time() * 1000)
-        since = now - int(hours * 3600 * 1000)
+        since = _since_ms(hours)
         m = " AND model = ?" if model else ""
         params = [since] + ([model] if model else [])
         iv_ms = interval * 1000
@@ -266,9 +271,16 @@ def timeseries(
         gmap = {r["bucket"]: dict(r) for r in gen}
 
         out = []
-        first_bucket = since - (since % iv_ms)
+        if since <= 0:
+            # all time: span the buckets that actually have data, not epoch 0
+            all_buckets = sorted({r["bucket"] for r in rows} | set(gmap))
+            first_bucket = all_buckets[0] if all_buckets else now
+            last_bucket = all_buckets[-1] if all_buckets else now
+        else:
+            first_bucket = since - (since % iv_ms)
+            last_bucket = now
         b = first_bucket
-        while b <= now:
+        while b <= last_bucket:
             r = next((dict(x) for x in rows if x["bucket"] == b), None)
             g = gmap.get(b)
             if r or g:
@@ -300,13 +312,13 @@ def timeseries(
 # ------------------------------------------------------------------ tasks
 @app.get("/api/tasks")
 def tasks(
-    hours: float = Query(24, ge=0.05, le=24 * 30),
+    hours: float = Query(24, ge=0, le=24 * 366),
     model: Optional[str] = None,
     limit: int = Query(200, ge=1, le=2000),
 ):
     conn = get_db()
     try:
-        since = int((time.time() - hours * 3600) * 1000)
+        since = _since_ms(hours)
         m = " AND model = ?" if model else ""
         params = [since] + ([model] if model else [])
         rows = conn.execute(f"""
@@ -321,10 +333,10 @@ def tasks(
 
 # --------------------------------------------------------- model lifecycle
 @app.get("/api/model-events")
-def model_events(hours: float = Query(72, ge=0.05, le=24 * 90)):
+def model_events(hours: float = Query(72, ge=0, le=24 * 366)):
     conn = get_db()
     try:
-        since = int((time.time() - hours * 3600) * 1000)
+        since = _since_ms(hours)
         rows = conn.execute(
             "SELECT * FROM model_events WHERE ts >= ? ORDER BY ts DESC LIMIT 500",
             (since,),
@@ -352,10 +364,10 @@ def live_models():
 
 # ------------------------------------------------------------- cache errors
 @app.get("/api/cache-events")
-def cache_events(hours: float = Query(72, ge=0.05, le=24 * 90)):
+def cache_events(hours: float = Query(72, ge=0, le=24 * 366)):
     conn = get_db()
     try:
-        since = int((time.time() - hours * 3600) * 1000)
+        since = _since_ms(hours)
         rows = conn.execute(
             "SELECT * FROM cache_events WHERE ts >= ? ORDER BY ts DESC LIMIT 500",
             (since,),
@@ -366,10 +378,10 @@ def cache_events(hours: float = Query(72, ge=0.05, le=24 * 90)):
 
 
 @app.get("/api/errors")
-def errors(hours: float = Query(72, ge=0.05, le=24 * 90), limit: int = 200):
+def errors(hours: float = Query(72, ge=0, le=24 * 366), limit: int = 200):
     conn = get_db()
     try:
-        since = int((time.time() - hours * 3600) * 1000)
+        since = _since_ms(hours)
         rows = conn.execute(
             f"SELECT * FROM errors WHERE ts >= ? ORDER BY ts DESC LIMIT {int(limit)}",
             (since,),

@@ -3,14 +3,19 @@
 Streams `journalctl -u llama-swap -o short-iso`, parses it with
 llama_log_parser, and writes token/cache/model metrics to SQLite.
 
-Run: python3 collector.py [--once]
-  --once  backfill + drain current journal, then exit (used by tests/cron)
+Run: python3 collector.py [--once] [--backfill]
+  --once      backfill + drain current journal, then exit (used by tests/cron)
+  --backfill  force a backfill even when the DB already has data (full-journal
+              re-collection; upserts + ts-dedupe keep it idempotent)
 
 Design notes:
   * Only ONE llama-server process is alive at a time (llama-swap default),
     so model attribution from markers is unambiguous; task ids are only
     unique per process, hence the (model, process_start_ts, task) key.
-  * Backfill on first start (last 24 h by default), then follow.
+  * Backfill on first start covers the ENTIRE journal by default
+    (LTM_BACKFILL_HOURS=0); collected data is never deleted from the DB —
+    it is the permanent store, so windows of any length (10..31 d, "all")
+    can be queried later.
   * If the journalctl process dies (rotation, restart) we resume with
     --since <last seen ts>. Lines whose journal timestamp is <= last_ts are
     skipped at the collector, so any overlap (second-granular --since
@@ -44,7 +49,8 @@ DATA_DIR = BASE_DIR / "data"
 CONFIG = {
     "unit": os.environ.get("LTM_UNIT", "llama-swap"),
     "db_path": os.environ.get("LTM_DB", str(DATA_DIR / "monitor.db")),
-    "backfill_hours": float(os.environ.get("LTM_BACKFILL_HOURS", "24")),
+    # 0 = the whole journal (all available history), not just a trailing window.
+    "backfill_hours": float(os.environ.get("LTM_BACKFILL_HOURS", "0")),
     "flush_lines": int(os.environ.get("LTM_FLUSH_LINES", "2000")),
     "flush_sec": float(os.environ.get("LTM_FLUSH_SEC", "5")),
     "heartbeat_sec": float(os.environ.get("LTM_HEARTBEAT_SEC", "15")),
@@ -319,8 +325,12 @@ class Collector:
                 self.conn.executemany(
                     "INSERT INTO errors(model, ts, task, message) VALUES(?,?,?,?)",
                     self.buf_errors)
+            # last_ts is a cursor: only advance it, never regress (a parallel
+            # full-journal backfill may flush with an older max in flight).
             if self.last_ts:
-                meta_set(self.conn, "last_ts", str(self.last_ts))
+                prev = meta_get(self.conn, "last_ts")
+                if prev is None or self.last_ts > int(prev):
+                    meta_set(self.conn, "last_ts", str(self.last_ts))
             meta_set(self.conn, "collector_heartbeat", str(int(time.time() * 1000)))
         n_tasks, n_gen = len(self.buf_tasks), len(self.buf_gen)
         self.buf_tasks.clear(); self.buf_gen.clear()
@@ -349,9 +359,14 @@ class Collector:
 
     def backfill(self) -> None:
         hours = CONFIG["backfill_hours"]
-        cmd = ["journalctl", "-u", self.unit, "-o", "short-iso",
-               "--since", f"{hours} hours ago"]
-        print(f"[collector] backfill: {' '.join(cmd)}", flush=True)
+        cmd = ["journalctl", "-u", self.unit, "-o", "short-iso"]
+        if hours > 0:
+            cmd += ["--since", f"{hours} hours ago"]
+        else:
+            # no --since: the whole journal (all available history)
+            pass
+        print(f"[collector] backfill: {' '.join(cmd)}"
+              f"{'' if hours > 0 else '  (whole journal)'}", flush=True)
         with subprocess.Popen(cmd, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, text=True) as p:
             assert p.stdout is not None
@@ -360,6 +375,35 @@ class Collector:
                 if self.buf_lines >= CONFIG["flush_lines"]:
                     self.flush()
         self.flush()
+        self.dedupe_tables()
+
+    def dedupe_tables(self) -> None:
+        """Drop duplicate rows left by a full-journal re-backfill running
+        alongside the live collector (both legitimately re-read the same
+        history). Keeps the lowest id per natural key; tasks is already an
+        upsert and needs nothing. Idempotent — safe to run repeatedly.
+        """
+        dup_keys = {
+            "gen_samples": ("model", "task", "slot", "ts"),
+            "model_events": ("model", "ts", "kind", "reason",
+                             "n_slots", "n_ctx_slot", "file"),
+            "cache_events": ("model", "ts", "kind", "size_mib", "limit_mib"),
+            "swap_events": ("model", "ts", "evicted"),
+            "start_failures": ("model", "ts", "reason"),
+            "process_exits": ("model", "ts", "code", "err"),
+            "errors": ("model", "ts", "task", "message"),
+        }
+        total = 0
+        with self.conn:
+            for table, keys in dup_keys.items():
+                k = ", ".join(keys)
+                removed = self.conn.execute(
+                    f"DELETE FROM {table} WHERE id NOT IN "
+                    f"(SELECT MIN(id) FROM {table} GROUP BY {k})"
+                ).rowcount
+                total += removed or 0
+        if total:
+            print(f"[collector] dedupe: removed {total} duplicate rows", flush=True)
 
     def follow(self, once: bool = False) -> None:
         while True:
@@ -412,6 +456,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--once", action="store_true", help="backfill + drain, then exit")
     ap.add_argument("--no-backfill", action="store_true")
+    ap.add_argument("--backfill", action="store_true",
+                    help="force a backfill even if the DB already has data")
     args = ap.parse_args()
 
     conn = connect(CONFIG["db_path"])
@@ -419,13 +465,28 @@ def main() -> None:
 
     if not args.no_backfill:
         existing = int(meta_get(conn, "lines_processed") or 0)
-        if existing == 0 and meta_get(conn, "last_ts") is None:
+        fresh = existing == 0 and meta_get(conn, "last_ts") is None
+        if args.backfill or fresh:
             col.backfill()
         meta_set(conn, "lines_processed", str(existing + 1))
 
     col.seed_context()
     col.heal_orphans()
+    # Resume the follow from the DB cursor, not from the tail of the journal:
+    # without this a restart after downtime longer than ~500 journal lines
+    # silently skipped everything in between (info lost, and never
+    # re-collected — those lines age out of the journal). Skipped when a
+    # backfill just ran: it already advanced last_ts past everything.
+    if not col.last_ts:
+        prev_ts = meta_get(conn, "last_ts")
+        if prev_ts:
+            col.last_ts = int(prev_ts)
+            print(f"[collector] cursor from db last_ts={col.last_ts}", flush=True)
     col.follow(once=args.once)
+    if args.backfill:
+        # final pass: the live collector may have flushed the last
+        # overlapping seconds after our journal snapshot finished
+        col.dedupe_tables()
 
 
 if __name__ == "__main__":
