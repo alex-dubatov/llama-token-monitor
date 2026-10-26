@@ -21,11 +21,14 @@ Design notes:
     skipped at the collector, so any overlap (second-granular --since
     boundary, clock skew, re-reads after stall recovery) cannot produce
     duplicate rows.
-  * Stall watchdog: if journalctl -f makes no progress for
-    LTM_STALL_SEC (e.g. our wall clock ran behind the journal and
-    --since points into the future), we abort the follow and resume from
-    max(now - LTM_STALL_LOOKBACK_MIN, 0); the ts-based skip discards the
-    re-read lines, so no data is double-counted.
+  * Stall watchdog: if journalctl -f delivers nothing for LTM_STALL_SEC
+    while the journal itself has newer entries (journalctl wedged, not a
+    quiet journal), we abort the follow and re-follow from the cursor; the
+    ts-based skip discards the re-read lines, so no data is double-counted.
+  * Liveness: the `collector_heartbeat` marker in `meta` is refreshed on
+    every loop tick (rate-limited to LTM_HEARTBEAT_SEC), independently of
+    whether there is anything to flush — a quiet journal produces no rows at
+    all, and the dashboard must not read that as a dead collector.
 """
 from __future__ import annotations
 
@@ -33,10 +36,12 @@ import argparse
 import hashlib
 import json
 import os
+import queue
 import re
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -56,6 +61,12 @@ CONFIG = {
     "heartbeat_sec": float(os.environ.get("LTM_HEARTBEAT_SEC", "15")),
     "stall_sec": float(os.environ.get("LTM_STALL_SEC", "300")),
 }
+
+# Upper bound on lines buffered between the journal reader and the parser.
+# Keeps memory flat during a full-journal backfill: the reader blocks, so
+# journalctl blocks on the pipe, same backpressure a blocking readline()
+# gave us.
+QUEUE_MAX_LINES = max(1, int(os.environ.get("LTM_QUEUE_MAX_LINES", "5000")))
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -133,6 +144,39 @@ def meta_set(conn: sqlite3.Connection, key: str, value: str) -> None:
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         (key, value),
     )
+
+
+class _ReaderState:
+    """Outcome of the journal reader thread."""
+
+    def __init__(self) -> None:
+        self.finished = threading.Event()
+        self.error: BaseException | None = None
+
+
+def _pump(proc, q: "queue.Queue", state: _ReaderState) -> None:
+    """Copy journalctl's stdout into a queue.
+
+    Reading the pipe in a thread lets the main loop time out on an idle
+    journal instead of blocking in readline() forever — the heartbeat has to
+    keep ticking even when llama-swap produces no log lines at all.
+
+    The queue is bounded, so a slow parser blocks the reader, which blocks
+    journalctl on the pipe: the same backpressure the blocking readline()
+    gave us, without unbounded memory during a full-journal backfill.
+
+    `state.finished` is set only after every line has been queued, so the
+    consumer can drain the queue before it stops; `state.error` holds the
+    exception that killed the reader (a clean EOF leaves it None).
+    """
+    try:
+        for line in proc.stdout:
+            q.put(line)
+    except Exception as exc:  # noqa: BLE001 - must not kill the follow loop
+        state.error = exc
+        print(f"[collector] journal reader stopped: {exc!r}", flush=True)
+    finally:
+        state.finished.set()
 
 
 class Collector:
@@ -279,7 +323,26 @@ class Collector:
         self.buf_lines += res.lines
 
     # ------------------------------------------------------------- flush
+    def _heartbeat(self) -> None:
+        """Refresh the liveness marker in `meta`.
+
+        Must run even when there is nothing to flush: a quiet journal (no
+        inference for hours) produces no rows at all, and the dashboard
+        reads a stale heartbeat as a dead collector.
+        """
+        now = int(time.time() * 1000)
+        last = meta_get(self.conn, "collector_heartbeat")
+        if last is not None:
+            delta = now - int(last)
+            # delta < 0 means the clock stepped backwards: write the new
+            # (lower) value instead of freezing the marker until it catches up.
+            if 0 <= delta < CONFIG["heartbeat_sec"] * 1000:
+                return
+        with self.conn:
+            meta_set(self.conn, "collector_heartbeat", str(now))
+
     def flush(self) -> None:
+        self._heartbeat()
         if not any([self.buf_tasks, self.buf_gen, self.buf_model_events,
                     self.buf_cache_events, self.buf_swap, self.buf_failures,
                     self.buf_exits, self.buf_errors]):
@@ -331,7 +394,6 @@ class Collector:
                 prev = meta_get(self.conn, "last_ts")
                 if prev is None or self.last_ts > int(prev):
                     meta_set(self.conn, "last_ts", str(self.last_ts))
-            meta_set(self.conn, "collector_heartbeat", str(int(time.time() * 1000)))
         n_tasks, n_gen = len(self.buf_tasks), len(self.buf_gen)
         self.buf_tasks.clear(); self.buf_gen.clear()
         self.buf_model_events.clear(); self.buf_cache_events.clear()
@@ -406,6 +468,10 @@ class Collector:
             print(f"[collector] dedupe: removed {total} duplicate rows", flush=True)
 
     def follow(self, once: bool = False) -> None:
+        # The flush timer deliberately survives a re-follow: otherwise a
+        # journalctl that keeps dying would starve the heartbeat (every
+        # iteration would reset it and flush() would never be reached).
+        last_flush = time.time()
         while True:
             since = self.last_ts
             # If our cursor is ahead of the newest journal entry (clock skew,
@@ -425,21 +491,77 @@ class Collector:
                 cmd += ["-n", "500"]
             cmd += ["-f"] if not once else ["-n", "1000000"]
             print(f"[collector] follow: {' '.join(cmd)}", flush=True)
-            last_flush = time.time()
-            last_line = time.time()
+            last_recv = time.time()
+            last_stall_check = last_recv
+            last_seen_ts = self.last_ts
             try:
                 with subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                      stderr=subprocess.DEVNULL, text=True) as p:
+                                      stderr=subprocess.DEVNULL, text=True,
+                                      errors="replace") as p:
                     assert p.stdout is not None
-                    for line in p.stdout:
-                        last_line = time.time()
-                        self.feed_lines([line])
-                        now = time.time()
-                        if (self.buf_lines >= CONFIG["flush_lines"]
-                                or now - last_flush >= CONFIG["flush_sec"]):
-                            self.flush()
-                            last_flush = now
-                    p.wait()
+                    q: "queue.Queue" = queue.Queue(maxsize=QUEUE_MAX_LINES)
+                    state = _ReaderState()
+                    reader = threading.Thread(target=_pump, args=(p, q, state),
+                                              daemon=True)
+                    reader.start()
+                    try:
+                        while True:
+                            try:
+                                item = q.get(timeout=1.0)
+                            except queue.Empty:
+                                item = None
+                            if item is not None:
+                                last_recv = time.time()
+                                ts = self._line_ts_ms(item)
+                                if ts:
+                                    last_seen_ts = max(last_seen_ts, ts)
+                                self.feed_lines([item])
+                            now = time.time()
+                            # Liveness marker first and unconditionally: it
+                            # must not depend on there being anything to
+                            # flush, and it must tick even if journalctl
+                            # keeps dying and we re-follow in a tight loop.
+                            self._heartbeat()
+                            if (self.buf_lines >= CONFIG["flush_lines"]
+                                    or now - last_flush >= CONFIG["flush_sec"]):
+                                self.flush()
+                                last_flush = now
+                            if item is None:
+                                if state.finished.is_set():
+                                    break
+                                # Nothing arrived for a long time. That is
+                                # normal for a quiet journal — unless the
+                                # journal has entries we have not consumed,
+                                # which means journalctl is wedged.
+                                if now - last_recv > CONFIG["stall_sec"]:
+                                    if now - last_stall_check >= CONFIG["stall_sec"]:
+                                        last_stall_check = now
+                                        jm = self._journal_max_ts()
+                                        if jm and jm > last_seen_ts:
+                                            print(f"[collector] journal stalled: "
+                                                  f"no lines for {now - last_recv:.0f}s "
+                                                  f"while journal is at {jm}; re-following",
+                                                  flush=True)
+                                            break
+                    finally:
+                        # Never let Popen.__exit__ own the wait: on an
+                        # exception it would block on a live journalctl -f
+                        # forever, and systemd would never restart us.
+                        try:
+                            p.wait(timeout=1)
+                        except subprocess.TimeoutExpired:
+                            p.terminate()
+                            try:
+                                p.wait(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                p.kill()
+                                p.wait()
+                    if state.error is not None:
+                        # The reader died mid-stream (e.g. a read error): the
+                        # cursor cannot advance past the bad line, so a
+                        # re-follow would spin on the same line. Die instead
+                        # and let systemd restart us — visible, not silent.
+                        raise RuntimeError(f"journal reader failed: {state.error!r}")
             except KeyboardInterrupt:
                 self.flush()
                 raise

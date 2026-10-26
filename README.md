@@ -54,6 +54,14 @@ systemctl --user status llama-token-monitor-collector.service  # journalctl -> S
   `last_ts` оказался новее последнего записи журнала (сдвиг часов),
   он перезацепляет `--since` к максимуму журнала, а duple-по-времени и
   upsert по (model, process_start_ts, task) не дают дублей.
+- Живость (`/api/status` → `collector_alive`) меряется по `collector_heartbeat`
+  в таблице `meta`: метка обновляется на каждом тике цикла (не чаще
+  `LTM_HEARTBEAT_SEC` = 15 с) независимо от того, есть ли что записывать —
+  иначе на тихом журнале (час без инференса) дашборд считал бы живого
+  сборщика мёртвым.
+- Сторож зависаний: если journalctl жив, но не отдаёт строк дольше
+  `LTM_STALL_SEC` (300 с), при том что в журнале есть более свежие записи,
+  сборщик считает journalctl зависшим и перезацепляет follow с курсора.
 
 Доступ с ноутбука (Windows, Caddy на `C:\Users\Alexander\tools\caddy`):
 
