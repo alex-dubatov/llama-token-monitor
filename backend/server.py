@@ -114,8 +114,7 @@ def summary(
               SUM(completed) AS completed,
               SUM(prompt_new_tokens) AS prompt_new,
               SUM(prompt_total_est) AS prompt_total,
-              SUM(CASE WHEN cache_hit_ratio IS NOT NULL
-                 THEN cache_hit_ratio * prompt_total_est ELSE 0 END) AS prompt_cached,
+              SUM(MAX(prompt_total_est - prompt_new_tokens, 0)) AS prompt_cached,
               SUM(gen_tokens) AS generated,
               SUM(total_tokens) AS total,
               SUM(prompt_ms) AS prompt_ms_sum,
@@ -154,8 +153,7 @@ def summary(
               COUNT(*) AS requests,
               SUM(prompt_new_tokens) AS prompt_new,
               SUM(prompt_total_est) AS prompt_total,
-              SUM(CASE WHEN cache_hit_ratio IS NOT NULL
-                 THEN cache_hit_ratio * prompt_total_est ELSE 0 END) AS prompt_cached,
+              SUM(MAX(prompt_total_est - prompt_new_tokens, 0)) AS prompt_cached,
               SUM(gen_tokens) AS generated,
               SUM(prompt_ms) AS prompt_ms_sum,
               SUM(gen_ms) AS gen_ms_sum,
@@ -241,8 +239,7 @@ def timeseries(
               COUNT(*) AS requests,
               SUM(prompt_new_tokens) AS prompt_new,
               SUM(prompt_total_est) AS prompt_total,
-              SUM(CASE WHEN cache_hit_ratio IS NOT NULL
-                 THEN cache_hit_ratio * prompt_total_est ELSE 0 END) AS prompt_cached,
+              SUM(MAX(prompt_total_est - prompt_new_tokens, 0)) AS prompt_cached,
               SUM(gen_tokens) AS generated,
               SUM(prompt_ms) AS prompt_ms_sum,
               SUM(gen_ms) AS gen_ms_sum,

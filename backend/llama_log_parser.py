@@ -25,8 +25,21 @@ server-task.cpp) of THIS build:
     -> live generation telemetry, printed >= every 3s while N >= 100.
        N is cumulative within the task; W is the 3-second window speed.
   * "prompt processing, n_tokens = N, progress = P, t = T s / S t/s"
-    -> live prefill telemetry; N = processed so far, P = prompt.n_tokens()/
-       task.n_tokens() (so total prompt = N/P at the last sample).
+    -> live prefill telemetry; N = stats.n_prompt_processed (NEW tokens processed
+       so far); P = prompt.n_tokens() / task.n_tokens(), and prompt.n_tokens()
+       is (n_past + processed) — it INCLUDES the cached prefix. So the total
+       prompt is (n_past + N) / P, NOT N / P: with a cache hit the naive
+       N / P deflates the total by the cache-hit fraction (it collapses to ~N).
+       Only printed while the prefill has already run >= 3 s, and P comes with
+       two decimals (0.99 is not 1.00), so this is a fallback signal only.
+  * "release: id S | task N | stop processing: n_tokens = L, truncated = K"
+    -> L = slot.prompt.n_tokens() at release = cached prefix + NEW tokens +
+       generated tokens (generated ones are kept in the slot prompt). Hence the
+       AUTHORITATIVE per-request numbers:
+           prompt_total = L - n_gen
+           cached       = L - n_gen - n_prompt_processed
+       Cross-checked against f_sim: f_sim_best * (L - n_gen) matches
+       (L - n_gen - new) to well under 1% on this rig's log.
   * "making room for prompt cache entry, removing oldest entry (size = X MiB)"
     -> an entry of the RAM prompt cache (--cache-ram) was EVICTED: that
        conversation will be fully recomputed when it returns.
@@ -148,7 +161,7 @@ class Task:
     completed: bool = False
     # prompt (prefill)
     prompt_new_tokens: int = 0        # actually processed (cached prefix skipped)
-    prompt_total_est: int = 0         # full request prompt size (from progress lines)
+    prompt_total_est: int = 0         # FULL prompt = cached + new (see refresh_totals)
     prompt_ms: float = 0.0
     prompt_tps: float = 0.0
     prompt_samples: int = 0
@@ -176,13 +189,42 @@ class Task:
     def cache_hit_tokens_est(self) -> int:
         """Prompt tokens skipped because already in the slot's KV cache.
 
-        = total requested prompt - tokens actually re-processed. Self-consistent:
-        prompt_new_tokens + cache_hit_tokens_est == prompt_total_est. For fully
-        cached prompts with no progress samples, prompt_total_est falls back to
-        prompt_new_tokens, so this is 0 (true total is not in the log); the LCP
-        similarity ratio cache_hit_ratio (f_sim_best) is then the only signal.
+        = prompt_total_est - prompt_new_tokens, so by construction
+        prompt_new_tokens + cache_hit_tokens_est == prompt_total_est (this is
+        exactly how llama.cpp counts it: `prompt_tokens_total` excludes cached
+        tokens, `prompt_tokens_cached_total` is the cached part).
         """
         return max(0, self.prompt_total_est - self.prompt_new_tokens)
+
+    # f_sim_best is logged with 3 decimals, so 1/(1-f) explodes past this cap
+    F_SIM_CAP = 0.999
+
+    def refresh_totals(self) -> None:
+        """Recompute prompt_total_est = full prompt (cached + new).
+
+        Priority of sources, most authoritative first:
+
+        1. release line: total = n_tokens_at_release - n_gen. That line carries
+           slot.prompt.n_tokens(), which is cached_prefix + new + generated.
+        2. f_sim_best (LCP ratio): total = new / (1 - f_sim). Only for tasks
+           whose release line is missing (aborted / process killed).
+        3. no cache signal at all: total = new (nothing was cached).
+
+        The old `processed / progress` estimate is NOT used: progress already
+        counts the cached prefix, so that formula silently deflates the total to
+        ~new tokens on every cache hit.
+        """
+        new = self.prompt_new_tokens
+        if new <= 0:
+            return
+        total = 0
+        if self.release_total_tokens > 0:
+            total = self.release_total_tokens - self.gen_tokens
+        elif self.cache_hit_ratio:
+            f = min(float(self.cache_hit_ratio), self.F_SIM_CAP)
+            if f > 0:
+                total = int(round(new / (1.0 - f)))
+        self.prompt_total_est = max(new, total)
 
     def to_row(self) -> dict:
         return {
@@ -394,10 +436,9 @@ class LlamaLogParser:
             t = self._task(res, int(m.group(2)), ts_ms, int(m.group(1)))
             t.prompt_samples += 1
             t.prompt_max_tps = max(t.prompt_max_tps, float(m.group(6)))
-            # total prompt estimate: processed / progress (progress > 0)
-            prog = float(m.group(4))
-            if prog > 0.5:  # only trust it near the end, otherwise N is small
-                t.prompt_total_est = max(t.prompt_total_est, int(round(int(m.group(3)) / prog)))
+            # NOT used for the prompt total: `progress` counts the cached prefix
+            # too, so processed/progress under-reports the prompt (see module
+            # docstring). The release line gives the exact size instead.
             return
         m = RE_PROMPT_EVAL.match(msg)
         if m:
@@ -407,8 +448,7 @@ class LlamaLogParser:
             t.prompt_ms = float(m.group(3))
             if t.prompt_new_tokens:
                 t.prompt_tps = t.prompt_new_tokens * 1000.0 / t.prompt_ms
-            if t.prompt_total_est == 0:
-                t.prompt_total_est = t.prompt_new_tokens
+            t.refresh_totals()
             t.last_ts = ts_ms
             return
         m = RE_EVAL_TIME.match(msg)
@@ -419,6 +459,7 @@ class LlamaLogParser:
             t.gen_ms = float(m.group(3))
             if t.gen_tokens:
                 t.gen_tps = t.gen_tokens * 1000.0 / t.gen_ms
+            t.refresh_totals()
             t.last_ts = ts_ms
             return
         m = RE_TOTAL_TIME.match(msg)
@@ -462,6 +503,8 @@ class LlamaLogParser:
             t = self._task(res, int(m.group(2)), ts_ms, int(m.group(1)))
             t.release_total_tokens = int(m.group(3))
             t.truncated = int(m.group(4))
+            # slot prompt at release = cached + new + generated -> exact total
+            t.refresh_totals()
             t.last_ts = ts_ms
             return
 

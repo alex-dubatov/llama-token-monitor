@@ -18,9 +18,9 @@ llama-swap на этой машине.
 
 | Метрика | Откуда в логе |
 |---|---|
-| Входные токены, всего (`prompt_total_est`) | `prompt processing` прогресс-строки: `n_tokens / progress` |
-| Входные токены, новые (`prompt_new_tokens`) | `prompt eval time = X ms / N tokens` → N = `n_prompt_processed` (хвост, пере-процессированный; при cache hit мало) |
-| Из кэша (`prompt_cached` / `cache_hit_ratio`) | `selected slot by LCP similarity, f_sim_best = F` → доля запроса, уже присутствовавшая в KV-кэше слота; `LRU` = 0 |
+| Входные токены, всё (`prompt_total_est`) | `release: ... stop processing: n_tokens = L` минус n_gen: в момент release промпт слота = кэш-префикс + новые + сгенерированные, поэтому полный промпт = `L - n_gen` |
+| Входные токены, новые (`prompt_new_tokens`) | `prompt eval time = X ms / N tokens` → N = `n_prompt_processed` (только новый хвост; при cache hit мало) |
+| Из кэша (`cache_hit_tokens_est` / `cache_hit_ratio`) | `prompt_total_est - prompt_new_tokens` — та же семантика, что у `prompt_tokens_cached_total` в llama.cpp. Отдельно хранится `cache_hit_ratio` = `f_sim_best` (доля LCP из `selected slot by LCP similarity`), это независимый сигнал, а не источник цифры для карточки |
 | Выходные токены (`gen_tokens`) | финальная `eval time = X ms / N tokens` → N = `n_gen` (суммарно за задачу) |
 | Скорость генерации (live) | живые сэмплы `tg = ... t/s` / `tg_3s` → таблица `gen_samples` |
 | Скорость prefill | `prompt_new_tokens / prompt_ms` |
@@ -35,6 +35,34 @@ llama-swap на этой машине.
 `prompt eval N` — только новый хвост; финальный `eval time N` — всего сгенерировано;
 `f_sim_best = lcp_length / task_tokens` — реальный сигнал cache hit;
 `graphs reused` — переиспользование CUDA-графов, не prompt-кэш.
+
+## Prompt total = prompt new + from cache
+
+В llama.cpp это тождество выполняется по определению: `prompt_tokens_total`
+(«Number of prompt tokens processed, excluding cached tokens») и
+`prompt_tokens_cached_total` — две половины одного промпта, их сумма и есть
+полный промпт запроса. В ответе это поля `timings.prompt_n` / `timings.cache_n`.
+
+Дашборд раньше это тождество ломал, потому что «Prompt total» брался из
+прогресс-строки как `n_tokens / progress`, а `progress` в llama.cpp считается
+как `(n_past + processed) / task_tokens`, т.е. уже включает кэш-префикс.
+Значит `n_tokens / progress` = `total * processed / (n_past + processed)` —
+при cache hit это ~новые токены, а не весь промпт. Плюс прогресс-строки вообще
+печатаются только когда prefill уже идёт > 3 с, и `progress` в них с двумя
+знаками. В итоге «Prompt total» ≈ «Prompt new» (замер по БД: отношение 0.999),
+а «From cache» = `f_sim_best * prompt_total_est`, т.е. доля, умноженная на
+занижённый итог — цифры в трёх карточках были из разных оценок и не сходились.
+
+Сейчас «Prompt total» берётся из строки release: `stop processing: n_tokens = L`
+печатает `slot.prompt.n_tokens()`, а там кэш-префикс + новые + сгенерированные,
+поэтому `prompt_total = L - n_gen`, `cached = prompt_total - new`. Перекрёстная
+проверка по логу: `f_sim_best * (L - n_gen)` совпадает с `L - n_gen - new`
+с точностью до процентов. Для задач без release-строки (процесс убили) —
+фолбэк `new / (1 - f_sim_best)`.
+
+Историчные строки чинятся одноразово: `backend/migrate_totals.py`
+(`--dry-run` для проверки) — после неё «Prompt total» вырос с 126 M до 3.32 B
+токенов, hit rate 96.3%.
 
 ## Запуск
 
@@ -110,6 +138,7 @@ npm run build                         # production → frontend/dist
 
 ```bash
 $VENV backend/test_parser.py /tmp/llamaswap-sample.log   # парсер на реальном дамп-журнале
+$VENV backend/test_totals.py                             # инвариант new + cached == total на реальных строках
 $VENV backend/test_api.py                                # smoke всех API-эндпоинтов (сервер должен быть запущен)
 ```
 
@@ -125,6 +154,8 @@ backend/llama_log_parser.py   парсер journalctl → структуриро
 backend/collector.py          journalctl -f → SQLite (бэкилл всего журнала + follow)
 backend/server.py             FastAPI + отдача frontend/dist
 backend/test_parser.py        проверка парсера по дамп-журналу
+backend/test_totals.py        инвариант prompt total = new + cached
+backend/migrate_totals.py     одноразовый пересчёт prompt_total_est в старой БД
 backend/test_api.py           smoke всех эндпоинтов
 frontend/                     React-дашборд (Vite): src/App.jsx, Chart.jsx, api.js, format.js
 data/monitor.db               SQLite (tasks, gen_samples, model/cache/swap events, errors) — собственная БД, данные не удаляются

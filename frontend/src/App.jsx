@@ -161,7 +161,7 @@ export default function App() {
 
       <section className="cards">
         <Stat label="Requests" value={fmtTokExact(s.requests)} sub={`${fmtTokExact(s.completed)} completed${s.truncated ? ` · ${s.truncated} truncated` : ""}`} />
-        <Stat label="Prompt total" value={fmtTok(tk.prompt_total)} sub="input context (incl. cache)" accent="blue" />
+        <Stat label="Prompt total" value={fmtTok(tk.prompt_total)} sub="full prompt = new + cached" accent="blue" />
         <Stat label="Prompt new" value={fmtTok(tk.prompt_new)} sub="re-prefilled (cache miss)" accent="blue" />
         <Stat label="From cache" value={fmtTok(tk.prompt_cached)} sub={`hit rate ${fmtPct(s.cache_hit_rate)}`} accent="teal" />
         <Stat label="Generated" value={fmtTok(tk.generated)} sub="output tokens" accent="purple" />
