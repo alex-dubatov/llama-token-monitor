@@ -17,3 +17,6 @@ frontend/dist/
 # misc
 *.log
 .DS_Store
+
+# task run artifacts (attached to the kanban card, not source)
+out/
