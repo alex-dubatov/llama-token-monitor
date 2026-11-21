@@ -3,15 +3,20 @@
 Streams `journalctl -u llama-swap -o short-iso`, parses it with
 llama_log_parser, and writes token/cache/model metrics to SQLite.
 
-Run: python3 collector.py [--once] [--backfill]
+Run: python3 collector.py [--once] [--backfill] [--no-strata]
   --once      backfill + drain current journal, then exit (used by tests/cron)
   --backfill  force a backfill even when the DB already has data (full-journal
               re-collection; upserts + ts-dedupe keep it idempotent)
+  --no-strata do not start the Strata source thread (journald only)
 
 Design notes:
   * Only ONE llama-server process is alive at a time (llama-swap default),
     so model attribution from markers is unambiguous; task ids are only
     unique per process, hence the (model, process_start_ts, task) key.
+  * A second source, Strata, runs in its own daemon thread
+    (strata_collector.py): it tails ~/.local/state/strata/events.jsonl and
+    polls :8082/metrics. It uses its own SQLite connection and its own retry
+    loop, so a missing/stopped Strata cannot stall or kill journal collection.
   * Backfill on first start covers the ENTIRE journal by default
     (LTM_BACKFILL_HOURS=0); collected data is never deleted from the DB —
     it is the permanent store, so windows of any length (10..31 d, "all")
@@ -580,10 +585,19 @@ def main() -> None:
     ap.add_argument("--no-backfill", action="store_true")
     ap.add_argument("--backfill", action="store_true",
                     help="force a backfill even if the DB already has data")
+    ap.add_argument("--no-strata", action="store_true",
+                    help="do not start the Strata source thread")
     args = ap.parse_args()
 
     conn = connect(CONFIG["db_path"])
     col = Collector(conn, CONFIG["unit"])
+
+    # Strata collector: separate thread + connection + retry loop, so Strata
+    # being down (or its event file being rotated) never touches the journal
+    # path. LTM_STRATA=0 disables it.
+    if not args.no_strata:
+        from strata_collector import start_strata_thread
+        start_strata_thread(CONFIG["db_path"])
 
     if not args.no_backfill:
         existing = int(meta_get(conn, "lines_processed") or 0)

@@ -79,7 +79,11 @@ def run_collector(tmp, name, mode, lines=300, seconds=12, stall_sec=10):
     env["PATH"] = bindir + os.pathsep + env["PATH"]
     env.update(FAKE_JOURNALCTL=mode, FAKE_LINES=str(lines),
                LTM_DB=db, LTM_UNIT="fakeunit",
-               LTM_STALL_SEC=str(stall_sec), LTM_HEARTBEAT_SEC="5")
+               LTM_STALL_SEC=str(stall_sec), LTM_HEARTBEAT_SEC="5",
+               # these tests are about the journal path only: keep the Strata
+               # thread out of the subprocess so it cannot touch the real
+               # events file or add unrelated DB writes
+               LTM_STRATA="0")
     proc = subprocess.Popen([sys.executable, COLLECTOR, "--no-backfill"],
                             cwd=BACKEND, env=env, start_new_session=True,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

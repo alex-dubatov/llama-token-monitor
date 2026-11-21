@@ -31,4 +31,14 @@ export const api = {
   cacheEvents: (hours = 72) => get(`/api/cache-events?hours=${hours}`),
   errors: (hours = 72) => get(`/api/errors?hours=${hours}`),
   modelsKnown: () => get("/api/models-known"),
+
+  // windows where nothing was running (dashed markers on the X axis)
+  idle: (hours, minS) => get(`/api/idle?hours=${hours}&min_s=${minS}`),
+
+  // second source: Strata (its own event log + /metrics)
+  strataSummary: (hours) => get(`/api/strata/summary?hours=${hours}`),
+  strataSeries: (hours) => get(`/api/strata/series?hours=${hours}`),
+  strataIdle: (hours, minS) => get(`/api/strata/idle?hours=${hours}&min_s=${minS}`),
+  strataStatus: () => get("/api/strata/status"),
+  strataLive: () => get("/api/strata/live"),
 };

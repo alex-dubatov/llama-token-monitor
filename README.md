@@ -128,11 +128,79 @@ npm run build                         # production → frontend/dist
 | `/api/tasks?hours=24&limit=200` | построчные задачи со всеми полями |
 | `/api/model-events`, `/api/cache-events`, `/api/errors` | события |
 | `/api/models-known`, `/api/live-models` | реестр моделей / текущий статус из llama-swap :8080 |
+| `/api/idle?hours=24&min_s=60` | окна, когда не работал ни один слот (пунктир на графиках), `{from,to,seconds,kind}` |
+| `/api/strata/summary?window=1d\|7d\|all` | Strata: токены, средний decode, prefill, hit-rate, число запросов, занятость слотов |
+| `/api/strata/series?window=…[&interval=]` | Strata: таймсерия (0/1/2 слота, tok/s, токены, запросы) |
+| `/api/strata/idle?window=…&min_s=60` | Strata: окна простоя и «нет данных» |
+| `/api/strata/status`, `/api/strata/live` | живость коллектора, доступность источника, live-снимок `/metrics` |
+
+Все `/api/strata/*` принимают и `window=1h\|6h\|1d\|3d\|7d\|14d\|30d\|all`, и `hours=N`
+(дашборд передаёт `hours`, чтобы окно было тем же, что у llama-swap).
 
 У всех оконных эндпоинтов `hours` принимает 0 (всё время) до 24×366.
 Дашборд: селектор окна 1h/6h/1d/3d/7d/10d/14d/21d/28d/31d/all time;
 размер бакета графиков масштабируется (60 с ≤ 1d, 300 с ≤ 7d, 3600 с выше),
 у длинных окон ось X подписана датами.
+
+## Простои на оси X (пунктир)
+
+Требование заказчика: на всех графиках времени окна, где работы не было,
+рисуются **пунктиром по оси X** — не заливкой.
+
+- Порог настраивается в шапке (`простой ≥ N с`, по умолчанию 60 с),
+  значение хранится в `localStorage` (`ltm.idleMin`) и передаётся в API как `min_s`.
+  Окна короче порога не показываются.
+- У пунктира есть подпись в легенде («простой») и тултип с длительностью
+  (`<title>` у SVG-линии: «простой 12 мин»).
+- Ось X стала **временнóй**: домен расширяется до границ окон простоя.
+  Раньше точки ставились по индексу бакета, и простой после последнего
+  запроса (например, 4 суток) сжимался в точку нулевой ширины. При плотных
+  данных (обычный случай) шаг точек тот же, что и раньше, — вид не меняется;
+  меняется только растяжка разреженных участков, ради которых всё и делается.
+- Окно на разрыве данных (`gap` в `events.jsonl`) рисуется другим цветом и
+  подписано **«нет данных»** — это не простой: запросов там могли просто не
+  записать.
+
+## Второй источник: Strata
+
+`llama-swap` (journald) остаётся как был; Strata собирается **параллельно**,
+в отдельном потоке `collector.py` (своё SQLite-подключение, свой retry-цикл),
+поэтому упавшая/выключенная Strata не может остановить сбор журнала.
+Отключается `LTM_STRATA=0` (или `collector.py --no-strata`).
+
+| Вход | Что берём |
+|---|---|
+| `~/.local/state/strata/events.jsonl` (user-сервис `strata-events`) | точные интервалы: `queued → admitted → reading → first_token → finished`; `type:"gap"` — потерянные записи |
+| `GET http://127.0.0.1:8082/metrics` раз в 2 с | live-состояние, `totals`, токены последних 12 запросов (join по `request_id`) |
+| `~/.local/state/strata/launch/*.engine.log` | **только сверка токенов**. В строках нет таймстампов, привязывать их ко времени нельзя — в API это поле `engine_log_reference` |
+
+Коллектор:
+- tail по `inode + offset`, курсор в `meta.strata_cursor`: перезапуск не
+  теряет и не дублирует строки, при ротации файла переоткрывает с нуля;
+  недописанная последняя строка не потребляется, пока не появится `\n`;
+- при старте перечитывает хвост файла (256 КиБ) — чтобы запрос, начатый до
+  перезапуска, не остался без `admitted`;
+- запрос без `finished` **отбрасывается по таймауту** (`LTM_STRATA_REQ_TIMEOUT`,
+  1800 с): нет длительности — нет строки, иначе убитый движок оставлял бы фантомы;
+- при смене `instance_id` — новая строка в `strata_instances`; интервалы
+  разных инстансов не склеиваются (счётчик `seq` начинается заново);
+- если источник недоступен — ретраит, пишет `source unavailable` в
+  `meta.strata_status`, **пустых запросов в БД не пишет**.
+
+Таблицы (все миграции аддитивные, `CREATE ... IF NOT EXISTS` / `ADD COLUMN`):
+
+| Таблица | Что |
+|---|---|
+| `strata_requests` | запрос: `request_id, instance_id, started_at, first_token_at, finished_at, duration_s, prompt_tokens, reused_tokens, gen_tokens, decode_tok_s, prefill_tok_s, hit_rate, outcome, complete` |
+| `strata_instances` | старты движка: `instance_id`, первый/последний `seq`, `first_at/last_at` |
+| `strata_gaps` | разрывы: `from_seq, to_seq, start_at, end_at` (NULL `start_at` = лог начался не с начала) |
+| `strata_idle` | материализованные окна простоя (кэш для длинных окон; API считает свои, чтобы порог был точным) |
+| `strata_metrics` | последний снимок `/metrics` |
+
+Времена в БД — epoch **секунды** (как в `events.jsonl`), в API — миллисекунды
+(как в остальном дашборде). Каждый ответ `/api/strata/{summary,series,idle}`
+несёт `completeness` (`incomplete`, `gaps`, `coverage_from/to`, `note`):
+если в окне были `gap`-события, данные помечены как неполные.
 
 ## Проверки
 
@@ -140,6 +208,9 @@ npm run build                         # production → frontend/dist
 $VENV backend/test_parser.py /tmp/llamaswap-sample.log   # парсер на реальном дамп-журнале
 $VENV backend/test_totals.py                             # инвариант new + cached == total на реальных строках
 $VENV backend/test_api.py                                # smoke всех API-эндпоинтов (сервер должен быть запущен)
+
+# pytest: парсер событий Strata, окна простоя, коллектор и API на фикстуре
+$VENV -m pytest                    # backend/tests (нужны pytest + fastapi + httpx)
 ```
 
 Проверено на 12ч реальном журнале: 360 задач, 94.4% строк распознано,
@@ -157,6 +228,10 @@ backend/test_parser.py        проверка парсера по дамп-жу
 backend/test_totals.py        инвариант prompt total = new + cached
 backend/migrate_totals.py     одноразовый пересчёт prompt_total_est в старой БД
 backend/test_api.py           smoke всех эндпоинтов
+backend/strata_core.py        чистая логика Strata: парсер событий, объединение интервалов, окна простоя
+backend/strata_store.py       аддитивная схема + запросы (strata_requests/instances/gaps/idle/metrics)
+backend/strata_collector.py   tail events.jsonl + опрос /metrics → SQLite (поток внутри collector.py)
+backend/tests/                pytest: события, окна простоя, коллектор/API на фикстуре events.jsonl
 frontend/                     React-дашборд (Vite): src/App.jsx, Chart.jsx, api.js, format.js
 data/monitor.db               SQLite (tasks, gen_samples, model/cache/swap events, errors) — собственная БД, данные не удаляются
 ```
