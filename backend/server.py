@@ -768,12 +768,19 @@ def strata_live():
 # single process. Registered last so /api/* routes take precedence.
 _DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 if _DIST.is_dir():
-    from fastapi.responses import FileResponse, HTMLResponse
+    from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
     _INDEX = _DIST / "index.html"
 
     @app.get("/{path:path}")
     def _spa(path: str):
+        # unknown API routes must answer JSON, never the SPA shell: the old
+        # build served index.html for /api/strata/* and the client died with
+        # "Unexpected token '<'" instead of a usable 404.
+        if path == "api" or path.startswith("api/"):
+            return JSONResponse(
+                {"detail": "unknown API endpoint", "path": "/" + path}, status_code=404
+            )
         # asset files resolve directly; anything else falls back to index.html
         candidate = _DIST / path
         if path and candidate.is_file():

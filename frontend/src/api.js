@@ -5,6 +5,15 @@ export const API = import.meta.env.VITE_LTM_API || "";
 async function get(path) {
   const r = await fetch(`${API}${path}`, { cache: "no-store" });
   if (!r.ok) throw new Error(`API ${path} -> HTTP ${r.status}`);
+  // A stale backend answers unknown routes with the SPA shell (HTML), which
+  // otherwise surfaces as "Unexpected token '<'" with no hint of the cause.
+  const ctype = (r.headers.get("content-type") || "").toLowerCase();
+  if (!ctype.includes("json")) {
+    throw new Error(
+      `API ${path} -> ${ctype || "unknown content-type"} instead of JSON ` +
+        `(backend is older than the frontend build?)`
+    );
+  }
   return r.json();
 }
 

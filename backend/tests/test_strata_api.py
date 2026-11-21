@@ -234,3 +234,22 @@ def test_engine_log_reference_is_token_only():
     assert data["files"] == 0 and data["error"] is None
     assert set(data) == {"requests", "prompt_tokens", "reused_tokens",
                          "generated", "files", "error"}
+
+
+def test_unknown_api_path_answers_json_not_spa(env):
+    """A stale/partial backend must not answer /api/* with index.html.
+
+    The SPA catch-all used to swallow unknown API routes, so the client died on
+    `Unexpected token '<'` after /api/strata/* was added to the frontend only.
+    """
+    import server
+
+    client = TestClient(server.app)
+    r = client.get("/api/strata/does-not-exist")
+    assert r.status_code == 404
+    assert r.headers["content-type"].startswith("application/json")
+    assert r.json()["detail"] == "unknown API endpoint"
+    # the SPA itself still works
+    root = client.get("/")
+    assert root.status_code == 200
+    assert "text/html" in root.headers["content-type"]

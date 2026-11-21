@@ -317,7 +317,7 @@ export default function App() {
               source {strataStatus?.source_available ? "ok" : "недоступен"}
             </span>
             <span className="sep">·</span> db: {strataStatus?.db_requests ?? "–"} requests,{" "}
-            {strataStatus?.db_instances ?? "–"} instances
+            инстансов: {strataStatus?.db_instances ?? "–"}
             {strataStatus?.last_error ? ` · ${strataStatus.last_error}` : ""}
           </>
         )}
