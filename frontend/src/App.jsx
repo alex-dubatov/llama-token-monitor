@@ -47,6 +47,12 @@ function IdleWindowTable({ windows, note, incomplete }) {
           них неизвестен, а не ноль
         </div>
       )}
+      <div className="idle-head">
+        <span>начало</span>
+        <span>тип</span>
+        <span>интервал</span>
+        <span className="r">длительность</span>
+      </div>
       <div className="events idle-list">
         {(windows || []).map((w, i) => (
           <div key={i} className={`ev idle-ev ${w.kind === "nodata" ? "idle-nodata" : ""}`}>
